@@ -2,6 +2,7 @@
 const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.32';
 const TF = 'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js';
 const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const TRAINED_MODEL_KEY = 'indexeddb://hand-motion-classifier-two-hands-v2';
 const $ = id => document.getElementById(id);
 const video = $('video'), canvas = $('overlay'), ctx = canvas.getContext('2d');
 const DURATION = 1500, STEPS = 20, MAX_GAP = 150;
@@ -10,7 +11,6 @@ const DETECT_INTERVAL = 1000 / 30 - 2;
 // Short gaps only: require real observations on both sides, no extrapolation.
 const MAX_MISSING_RATIO = 0.2;
 const DB_NAME = 'hand-motion-studio';
-const MODEL_KEY = 'indexeddb://handmotion-model';
 let dbPromise;
 function openDB() {
   if (dbPromise) return dbPromise;
@@ -24,30 +24,41 @@ function openDB() {
 }
 async function saveState() {
   try {
-    const db=await openDB();
-    await new Promise((resolve,reject)=>{const tx=db.transaction('app','readwrite');tx.objectStore('app').put({id:'main',data,names,meanings,library,target,trainedCounts});tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});
-  } catch(error) { say(`자동 저장 실패: ${error.message}. 브라우저 저장공간을 확인하세요.`); }
+    const db = await openDB();
+    await new Promise((resolve,reject) => {
+      const tx = db.transaction('app','readwrite');
+      tx.objectStore('app').put({id:'main',data,names,meanings,library,trainedCounts});
+      tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
+    });
+  } catch (error) { say(`자동 저장 실패: ${error.message}. 브라우저 저장공간을 확인하세요.`); }
 }
 async function restoreState() {
   try {
-    const db=await openDB();
-    const saved=await new Promise((resolve,reject)=>{const tx=db.transaction('app','readonly');const req=tx.objectStore('app').get('main');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});
-    if(!saved) return;
-    if(Array.isArray(saved.data)&&saved.data.length===2) data=saved.data;
-    if(Array.isArray(saved.names)&&saved.names.length===2) names=saved.names;
-    if(Array.isArray(saved.meanings)&&saved.meanings.length===2) meanings=saved.meanings;
-    if(Array.isArray(saved.library)&&saved.library.length===2) library=saved.library;
-    if(Number.isInteger(saved.target)&&saved.target>=1&&saved.target<=100) target=saved.target;
-    if(Array.isArray(saved.trainedCounts)&&saved.trainedCounts.length===2) trainedCounts=saved.trainedCounts;
-    for(let c=0;c<2;c++){$('name'+c).value=names[c];$('meaning'+c).value=meanings[c]||'';}
-    $('target').value=target; renderLibrary();controls();say('이전에 저장한 기록과 수화 사전을 불러왔습니다.');
-  } catch(error) { say(`저장된 기록을 불러오지 못했습니다: ${error.message}`); }
-  finally { restoring=false; controls(); }
+    const db = await openDB();
+    const saved = await new Promise((resolve,reject) => {
+      const tx = db.transaction('app','readonly');
+      const request = tx.objectStore('app').get('main');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    if (!saved) return;
+    if (Array.isArray(saved.data) && saved.data.length === 2) {
+      const compatible = saved.data.every(group => Array.isArray(group) && group.every(sequence => Array.isArray(sequence) && sequence.every(frame => Array.isArray(frame.v) && frame.v.length === 126)));
+      if (compatible) data = saved.data;
+      else { data = [[],[]]; trainedCounts = null; say('양손 인식으로 변경되어 기존 한 손 학습 데이터는 다시 수집해야 합니다.'); }
+    }
+    if (Array.isArray(saved.names) && saved.names.length === 2) names = saved.names;
+    if (Array.isArray(saved.meanings) && saved.meanings.length === 2) meanings = saved.meanings;
+    if (Array.isArray(saved.library) && saved.library.length === 2) library = saved.library;
+    if (Array.isArray(saved.trainedCounts) && saved.trainedCounts.length === 2) trainedCounts = saved.trainedCounts;
+    for (let c=0;c<2;c++) { $('name'+c).value=names[c]; $('meaning'+c).value=meanings[c] || ''; }
+    renderLibrary(); controls(); say('이전에 저장한 기록을 불러왔습니다.');
+  } catch (error) { say(`저장된 기록을 불러오지 못했습니다: ${error.message}`); }
 }
 let trackingSamples = [], lastStats = 0;
 const trackingInfo = document.createElement('p');
 trackingInfo.id = 'trackingInfo'; trackingInfo.className = 'note';
-trackingInfo.textContent = '분석 FPS — · 한 손 추적 · 목표 최대 30회/초';
+trackingInfo.textContent = '분석 FPS — · 양손 추적 · 목표 최대 30회/초';
 document.querySelector('.view').after(trackingInfo);
 function resetTrackingStats() { trackingSamples = []; lastStats = 0; }
 function updateTrackingStats(now, found) {
@@ -59,22 +70,27 @@ function updateTrackingStats(now, found) {
   const span = n > 1 ? now-trackingSamples[0].t : 0;
   const fps = span ? (n-1)*1000/span : 0;
   const rate = Math.round(trackingSamples.filter(s=>s.found).length/n*100);
-  trackingInfo.textContent = `분석 ${fps.toFixed(1)} FPS · 손 검출 ${rate}% · 한 손 추적`;
+  trackingInfo.textContent = `분석 ${fps.toFixed(1)} FPS · 양손 동시 검출 ${rate}%`;
 }
 function expiredCapture(now) {
   if (!capture || now < capture.start) return false;
   const last = capture.frames.at(-1)?.t ?? capture.start;
   return now-last > MAX_GAP;
 }
-let detector, tf, stream, model, loading = false, training = false, predicting = false, restoring = true;
+let detector, tf, stream, model, loading = false, training = false, predicting = false;
 let capture = null, ring = [], lastVideo = -1, lastDetect = 0, lastPredict = 0, raf;
 let data = [[], []];
 let names = ['좌→우', '위→아래'], meanings = ['', ''], library = [null,null], target = 10, trainedCounts = null;
-const libraryObjectUrls=[];
-function renderLibrary(){
- const host=$('gestureLibrary'); libraryObjectUrls.splice(0).forEach(url=>URL.revokeObjectURL(url)); host.replaceChildren();
- const items=library.filter(Boolean); if(!items.length){const p=document.createElement('p');p.className='empty-library';p.textContent='아직 저장된 수화가 없습니다. 수화 이름과 뜻을 입력하고 첫 동작을 기록해 보세요.';host.append(p);return;}
- items.forEach(item=>{const card=document.createElement('article');card.className='gesture-item';const h=document.createElement('h3');h.textContent=item.name||'이름 없는 동작';const desc=document.createElement('p');desc.textContent=item.meaning||'뜻 설명이 아직 입력되지 않았습니다.';card.append(h,desc);if(item.videoBlob){const player=document.createElement('video');const url=URL.createObjectURL(item.videoBlob);libraryObjectUrls.push(url);player.src=url;player.controls=true;player.playsInline=true;player.preload='metadata';card.append(player);}else{const note=document.createElement('p');note.className='note';note.textContent='실제 카메라 영상이 저장되지 않았습니다. 리셋 후 다시 촬영해 주세요.';card.append(note);}host.append(card);});
+const libraryObjectUrls = [];
+function renderLibrary() {
+  const host=$('gestureLibrary'); libraryObjectUrls.splice(0).forEach(url=>URL.revokeObjectURL(url)); host.replaceChildren();
+  const items=library.filter(Boolean);
+  if(!items.length){const p=document.createElement('p');p.className='empty-library';p.textContent='아직 저장된 수화가 없습니다. 수화 이름과 뜻을 입력하고 첫 동작을 기록해 보세요.';host.append(p);return;}
+  items.forEach(item=>{const card=document.createElement('article');card.className='gesture-item';const title=document.createElement('h3');title.textContent=item.name;const desc=document.createElement('p');desc.textContent=item.meaning||'뜻 설명이 아직 입력되지 않았습니다.';card.append(title,desc);const media=document.createElement('div');media.className='gesture-media';const videoBox=document.createElement('div');const videoTitle=document.createElement('strong');videoTitle.textContent='실제 카메라 영상';videoBox.append(videoTitle);if(item.videoBlob){const player=document.createElement('video');const url=URL.createObjectURL(item.videoBlob);libraryObjectUrls.push(url);player.src=url;player.controls=true;player.playsInline=true;videoBox.append(player);}else{const note=document.createElement('p');note.className='note';note.textContent='이 브라우저에서 영상 녹화를 지원하지 않아 좌표만 저장되었습니다.';videoBox.append(note);}const animationBox=document.createElement('div');const animationTitle=document.createElement('strong');animationTitle.textContent='손 좌표 애니메이션';const canvas=document.createElement('canvas');canvas.width=480;canvas.height=360;const play=document.createElement('button');play.className='secondary';play.textContent='애니메이션 재생';play.onclick=()=>playLandmarkAnimation(canvas,item.sequence);animationBox.append(animationTitle,canvas,play);media.append(videoBox,animationBox);card.append(media);host.append(card);});
+}
+function playLandmarkAnimation(canvas,sequence) {
+  if(!Array.isArray(sequence)||!sequence.length||sequence[0].length!==126){const c=canvas.getContext('2d');c.clearRect(0,0,canvas.width,canvas.height);return;}const c=canvas.getContext('2d');const links=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];let start=0;
+  const drawFrame=time=>{if(!start)start=time;const index=Math.floor((time-start)/90)%sequence.length;const values=sequence[index];c.fillStyle='#15243a';c.fillRect(0,0,canvas.width,canvas.height);for(let h=0;h<2;h++){const points=Array.from({length:21},(_,i)=>({x:values[(h*63)+i*3]*canvas.width,y:values[(h*63)+i*3+1]*canvas.height}));c.strokeStyle=h?'#ffbd69':'#54f5cf';c.lineWidth=5;links.forEach(([a,b])=>{c.beginPath();c.moveTo(points[a].x,points[a].y);c.lineTo(points[b].x,points[b].y);c.stroke();});c.fillStyle=h?'#ffbd69':'#fff';points.forEach(point=>{c.beginPath();c.arc(point.x,point.y,5,0,Math.PI*2);c.fill();});}if(time-start<1800)requestAnimationFrame(drawFrame);};requestAnimationFrame(drawFrame);
 }
 function modelSummary() {
   if (!trainedCounts) return '아직 학습한 모델이 없습니다.';
@@ -106,7 +122,7 @@ function changeTarget(value) {
   if (!Number.isInteger(n) || n < 1 || n > 100) {
     $('target').value = target; say('목표 횟수는 1~100 사이의 정수로 입력하세요.'); return;
   }
-  target = n; $('target').value = n; saveState(); controls();
+  target = n; $('target').value = n; controls();
 }
 $('target').onchange = () => changeTarget($('target').value);
 for (const n of [5,10,20]) $('goal'+n).onclick = () => changeTarget(n);
@@ -120,7 +136,7 @@ for (let c=0;c<2;c++) $('name'+c).onchange = () => {
 };
 const say = text => $('status').textContent = text;
 function controls() {
-  const busy = restoring || loading || training || !!capture;
+  const busy = loading || training || !!capture;
   $('start').disabled = busy || !!stream;
   $('stop').disabled = !stream || training;
   for (let c = 0; c < 2; c++) {
@@ -161,9 +177,9 @@ async function initialize() {
   tf = tensorflow;
   try { await tf.setBackend('webgl'); await tf.ready(); }
   catch { await tf.setBackend('cpu'); await tf.ready(); }
-  if (!model && trainedCounts) { try { model=await tf.loadLayersModel(MODEL_KEY); } catch { trainedCounts=null; await saveState(); } }
+  if (!model && trainedCounts) { try { model = await tf.loadLayersModel(TRAINED_MODEL_KEY); } catch { trainedCounts = null; await saveState(); } }
   const files = await vision.FilesetResolver.forVisionTasks(`${MP}/wasm`);
-  const options = {baseOptions:{modelAssetPath:MODEL,delegate:'GPU'},runningMode:'VIDEO',numHands:1,minHandDetectionConfidence:0.6,minHandPresenceConfidence:0.6,minTrackingConfidence:0.6};
+  const options = {baseOptions:{modelAssetPath:MODEL,delegate:'GPU'},runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:0.6,minHandPresenceConfidence:0.6,minTrackingConfidence:0.6};
   try { detector = await vision.HandLandmarker.createFromOptions(files, options); }
   catch { options.baseOptions.delegate = 'CPU'; detector = await vision.HandLandmarker.createFromOptions(files, options); }
 }
@@ -174,14 +190,14 @@ $('start').onclick = async () => {
     stream = await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:640},height:{ideal:480},frameRate:{ideal:30,max:30}}});
     video.srcObject = stream; await video.play(); await initialize();
     if (document.hidden) throw new Error('화면이 숨겨졌습니다. 돌아온 뒤 카메라를 다시 켜 주세요.');
-    lastVideo = -1; lastDetect = 0; resetTrackingStats(); ring = []; say('준비 완료. 한 손을 보이고 동작을 기록하세요.'); $('cue').textContent = '한 손을 화면 안에 보여 주세요';
+    lastVideo = -1; lastDetect = 0; resetTrackingStats(); ring = []; say('준비 완료. 양손을 화면 안에 보이고 동작을 기록하세요.'); $('cue').textContent = '양손을 화면 안에 보여 주세요';
     stream.getVideoTracks()[0].onended = () => stopCamera();
     raf = requestAnimationFrame(loop);
   } catch (e) { stopCamera(); say(e.name === 'NotAllowedError' ? '카메라 권한이 필요합니다. 브라우저 사이트 설정에서 허용한 뒤 다시 켜 주세요.' : `시작 실패: ${e.message}`); }
   finally { loading = false; controls(); }
 };
 function stopCamera() {
-  if(capture?.recorder&&capture.recorder.state!=='inactive'){capture.onVideoReady=null;try{capture.recorder.stop();}catch{}}
+  if(capture?.recorder&&capture.recorder.state!=='inactive'){capture.recorder.onstop=()=>{};try{capture.recorder.stop();}catch{}}
   cancelAnimationFrame(raf); stream?.getTracks().forEach(t => t.stop()); stream = null;
   video.srcObject = null; capture = null; predicting = false; ring = [];
   resetTrackingStats(); trackingInfo.textContent = '분석 FPS — · 카메라 꺼짐';
@@ -190,11 +206,10 @@ function stopCamera() {
 $('stop').onclick = () => { stopCamera(); say('카메라를 껐습니다. 수집한 좌표는 이 탭에 남아 있습니다.'); };
 document.addEventListener('visibilitychange', () => { if (document.hidden && stream) {stopCamera(); say('화면 전환으로 카메라를 껐습니다. 다시 켜 주세요.');} });
 window.addEventListener('pagehide', stopCamera);
-function abortCapture(message) { if(capture?.recorder&&capture.recorder.state!=='inactive'){try{capture.recorder.stop();}catch{}} capture = null; ring = []; $('cue').textContent = '다시 기록해 주세요'; say(message); controls(); }
+function abortCapture(message) { if(capture?.recorder&&capture.recorder.state!=='inactive'){capture.recorder.onstop=()=>{};try{capture.recorder.stop();}catch{}} capture = null; ring = []; $('cue').textContent = '다시 기록해 주세요'; say(message); controls(); }
 for (let c=0;c<2;c++) $('record'+c).onclick = () => {
-  if(!window.MediaRecorder){say('이 브라우저는 실제 카메라 영상 녹화를 지원하지 않습니다. 최신 Safari 또는 Chrome에서 열어 주세요.');return;}
   predicting = false; clearPrediction(); ring = [];
-  capture = {label:c,start:performance.now()+3000,frames:[],attempts:0,missing:0,recorder:null,recordingStarted:false,videoBlob:null}; controls(); say('정지 표현은 자세를 유지하고, 움직이는 표현은 기록 시간 안에 수행하세요.');
+  capture = {label:c,start:performance.now()+3000,frames:[],attempts:0,missing:0,recorder:null,chunks:[],videoBlob:null}; controls(); say('정지 표현은 자세를 유지하고, 움직이는 표현은 기록 시간 안에 수행하세요.');
 };
 // Interpolate by timestamps, rather than treating variable phone FPS as fixed FPS.
 function resample(frames) {
@@ -206,61 +221,67 @@ function resample(frames) {
     return a.v.map((v,k) => v+(b.v[k]-v)*u);
   });
 }
-// Each time step contains 63 wrist-relative shape coordinates and 2 trajectory values.
-// Palm-size normalization reduces distance-to-camera effects; orientation is preserved.
-// Keep wrist travel separately so centering the shape does not erase movement.
-const FEATURES_PER_STEP = 65;
+// Each time step stores both hands (21 landmarks x 3 coordinates each).
+// Each hand contributes 65 normalized features: 63 shape + 2 trajectory.
+const FEATURES_PER_HAND = 65;
+const FEATURES_PER_STEP = FEATURES_PER_HAND * 2;
 function features(sequence) {
-  const origin = sequence[0];
-  return sequence.flatMap(frame => {
-    const palm = [5,9,17].map(i => Math.hypot(
-      frame[i*3]-frame[0], frame[i*3+1]-frame[1], frame[i*3+2]-frame[2]
-    ));
+  const origins = [0, 63].map(offset => sequence[0].slice(offset, offset+63));
+  return sequence.flatMap(frame => [0, 1].flatMap(hand => {
+    const offset = hand * 63, values = frame.slice(offset, offset+63), origin = origins[hand];
+    const palm = [5,9,17].map(i => Math.hypot(values[i*3]-values[0], values[i*3+1]-values[1], values[i*3+2]-values[2]));
     const scale = Math.max(0.025, palm.reduce((a,b)=>a+b,0)/palm.length);
-    const shape = frame.map((v,k) => (v-frame[k%3])/scale*0.5);
-    // MediaPipe z is wrist-relative depth, not global camera depth: use x/y travel only.
-    return [...shape, (frame[0]-origin[0])*3, (frame[1]-origin[1])*3];
-  });
+    const shape = values.map((v,k) => (v-values[k%3])/scale*0.5);
+    return [...shape, (values[0]-origin[0])*3, (values[1]-origin[1])*3];
+  }));
 }
-function draw(points) {
+function draw(hands) {
   if(canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {canvas.width=video.videoWidth;canvas.height=video.videoHeight;}
   ctx.clearRect(0,0,canvas.width,canvas.height);
-  if(!points) return;
-  ctx.fillStyle='#54f5cf';
-  points.forEach(p=>{ctx.beginPath();ctx.arc(p.x*canvas.width,p.y*canvas.height,4,0,Math.PI*2);ctx.fill();});
+  if(!hands?.length) return;
+  const colors=['#54f5cf','#ffbd69'];
+  hands.forEach((points,h)=>{ctx.fillStyle=colors[h];points.forEach(p=>{ctx.beginPath();ctx.arc(p.x*canvas.width,p.y*canvas.height,5,0,Math.PI*2);ctx.fill();});});
 }
-function processFrame(points, now) {
-  draw(points);
+function getTwoHands(results) {
+  const hands=results.landmarks||[];
+  if(hands.length<2) return null;
+  const handedness=results.handedness||[];
+  const paired=hands.map((landmarks,i)=>({landmarks,label:handedness[i]?.[0]?.categoryName||''}));
+  // Stable identity across frames: anatomical Left first, then Right.
+  paired.sort((a,b)=>{const rank=x=>x.label.toLowerCase()==='left'?0:x.label.toLowerCase()==='right'?1:2;return rank(a)-rank(b)||a.landmarks[0].x-b.landmarks[0].x;});
+  return paired.slice(0,2).map(item=>item.landmarks);
+}
+function processFrame(hands, now) {
+  draw(hands);
   if(capture && now < capture.start) { $('cue').textContent = `준비 ${Math.ceil((capture.start-now)/1000)}`; return; }
-  if(capture && now >= capture.start && !capture.recordingStarted) {
-    capture.recordingStarted = true;
-    if(window.MediaRecorder && stream) {
-      try {
-        const types=['video/mp4;codecs=avc1','video/mp4','video/webm;codecs=vp9','video/webm'];
-        const mime=types.find(type=>MediaRecorder.isTypeSupported?.(type));
-        const active=capture, chunks=[];
-        active.recorder=mime?new MediaRecorder(stream,{mimeType:mime}):new MediaRecorder(stream);
-        active.recorder.ondataavailable=e=>{if(e.data?.size)chunks.push(e.data);};
-        active.recorder.onstop=()=>{active.videoBlob=chunks.length?new Blob(chunks,{type:active.recorder.mimeType||chunks[0].type||'video/webm'}):null;active.onVideoReady?.();};
-        active.recorder.onerror=()=>{active.videoError=true;};
-        active.recorder.start(200);
-      } catch(error) { capture.videoError=true; capture.recorder=null; }
-    } else capture.videoError=true;
+  if (capture && now >= capture.start && !capture.recorderStarted) {
+    capture.recorderStarted = true;
+    try {
+      if (!window.MediaRecorder) throw new Error('이 브라우저는 영상 녹화를 지원하지 않습니다.');
+      const types=['video/mp4;codecs=avc1','video/mp4','video/webm;codecs=vp9','video/webm'];
+      const mime=types.find(type=>MediaRecorder.isTypeSupported?.(type));
+      capture.recorder = mime ? new MediaRecorder(stream,{mimeType:mime}) : new MediaRecorder(stream);
+      const session=capture;
+      session.recorder.ondataavailable=event=>{if(event.data?.size)session.chunks.push(event.data);};
+      session.recorder.onstop=()=>{session.videoBlob=session.chunks.length?new Blob(session.chunks,{type:session.recorder.mimeType||session.chunks[0].type||'video/webm'}):null;session.onVideoReady?.();};
+      capture.recorder.start();
+    } catch(error) { capture.videoError=error.message; }
   }
-  if(capture) capture.attempts++;
-  if(!points) {
-    clearPrediction('손을 잠시 놓쳤습니다.');
+  if (capture) capture.attempts++;
+  if(!hands) {
+    clearPrediction('양손이 모두 보여야 합니다.');
     if(capture) {
       capture.missing++;
       if (expiredCapture(now)) abortCapture('손 추적이 0.15초 이상 끊겨 저장하지 않았습니다. 밝은 곳에서 다시 기록하세요.');
       else $('cue').textContent='손 추적 복구 대기 · 기록 중';
     } else {
       if (ring.length && now-ring.at(-1).t > MAX_GAP) ring=[];
-      $('cue').textContent='한 손을 보여 주세요';
+      $('cue').textContent='양손을 모두 화면 안에 보여 주세요';
     }
     return;
   }
-  const frame = {t:now,v:points.flatMap(p=>[1-p.x,p.y,p.z])};
+  // Mirror x so the feature coordinates match the mirrored preview.
+  const frame = {t:now,v:hands.flatMap(hand=>hand.flatMap(p=>[1-p.x,p.y,p.z]))};
   if(capture) {
     const frames=capture.frames;
     if((frames.length && now-frames.at(-1).t>MAX_GAP) || (!frames.length && now-capture.start>MAX_GAP)) return abortCapture('처리 속도가 너무 느립니다. 다른 앱을 닫고 다시 시도하세요.');
@@ -268,34 +289,32 @@ function processFrame(points, now) {
     if(now-capture.start>=DURATION) {
       if(frames.length<12) return abortCapture('실제 관찰한 좌표가 부족합니다. 다른 앱을 닫고 다시 시도하세요.');
       if(capture.missing/capture.attempts > MAX_MISSING_RATIO) return abortCapture('손을 놓친 비율이 20%를 넘어 저장하지 않았습니다. 밝은 곳에서 다시 기록하세요.');
-      const sequence=resample(frames), finished=capture, label=finished.label, repaired=finished.missing>0;
-      data[label].push(sequence); capture=null;
-      const saveVocabulary=()=>{
-        if(!library[label]) library[label]={name:names[label],meaning:meanings[label],sequence,videoBlob:finished.videoBlob||null,createdAt:Date.now()};
-        else {library[label].name=names[label];library[label].meaning=meanings[label];}
-        saveState();renderLibrary();
-      };
-      if(finished.recorder&&finished.recorder.state!=='inactive'){finished.onVideoReady=saveVocabulary;finished.recorder.stop();}
+      const sequence=resample(frames);
+      const finished=capture,label=finished.label,repaired=finished.missing>0;data[label].push(sequence);capture=null;
+      const saveVocabulary=()=>{if(!library[label] || !Array.isArray(library[label].sequence?.[0]) || library[label].sequence[0].length!==126){library[label]={name:names[label],meaning:meanings[label],sequence,videoBlob:finished.videoBlob||null,createdAt:Date.now()};}else{library[label].name=names[label];library[label].meaning=meanings[label];}saveState();renderLibrary();};
+      if(finished.recorder&&finished.recorder.state!=='inactive') { finished.onVideoReady=saveVocabulary; finished.recorder.stop(); }
       else saveVocabulary();
-      $('training').textContent='데이터를 추가했습니다. 첫 번째 성공한 촬영 영상은 수화 사전에 저장됩니다.';
-      $('cue').textContent='저장 완료';say(`${names[label]} ${data[label].length}회 저장${repaired?' (짧은 누락 보간)':''}. 첫 영상은 수화 사전에 보관됩니다.`);controls();saveState();
+      $('training').textContent='데이터를 추가했습니다. 목표 횟수를 모은 뒤 재학습하세요.';
+      $('cue').textContent='저장 완료';say(`${names[label]} ${data[label].length}회 저장${repaired?' (짧은 누락 보간)':''}. 첫 기록은 수화 사전에 보관됩니다.`);controls();saveState();
     }
     return;
   }
-  $('cue').textContent=predicting?'한 표현을 1.5초 동안 보여 주세요':'손 인식 중';
+  $('cue').textContent=predicting?'양손으로 표현을 1.5초 동안 보여 주세요':'양손 인식 중';
   if(!predicting) return;
   if(ring.length && now-ring.at(-1).t>MAX_GAP) {ring=[];clearPrediction('추적 대기 중');}
   ring.push(frame);
   while(ring.length>2 && ring[1].t<now-DURATION) ring.shift();
   if(ring.length<8 || now-ring[0].t<DURATION || now-lastPredict<250) return;
   lastPredict=now;
-  const recent=trackingSamples;
-  if(recent.length && recent.filter(sample=>!sample.found).length/recent.length>MAX_MISSING_RATIO) return clearPrediction('손 검출이 불안정합니다. 밝은 곳에서 다시 보여 주세요.');
+  const recent = trackingSamples;
+  if (recent.length && recent.filter(s=>!s.found).length/recent.length > MAX_MISSING_RATIO) return clearPrediction('손 검출이 불안정합니다. 밝은 곳에서 다시 보여 주세요.');
   const sequence=resample(ring);
   const probs=tf.tidy(()=>Array.from(model.predict(tf.tensor2d([features(sequence)])).dataSync()));
   for(let c=0;c<2;c++) {$('p'+c).textContent=`${(probs[c]*100).toFixed(1)}%`;$('m'+c).value=probs[c];}
-  const winner=probs[0]>probs[1]?0:1;
-  $('prediction').textContent=names[winner];$('cameraPrediction').textContent=`${names[winner]} · ${(probs[winner]*100).toFixed(1)}%`;$('cameraPrediction').hidden=false;
+  const winner = probs[0]>probs[1] ? 0 : 1;
+  $('prediction').textContent = names[winner];
+  $('cameraPrediction').textContent = `${names[winner]} · ${(probs[winner]*100).toFixed(1)}%`;
+  $('cameraPrediction').hidden = false;
 }
 function loop(now) {
   if(!stream) return;
@@ -307,16 +326,17 @@ function loop(now) {
     }
     if(!training && video.readyState>=2 && video.currentTime!==lastVideo && now-lastDetect>=DETECT_INTERVAL) {
       lastVideo=video.currentTime; lastDetect=now;
-      const points = detector.detectForVideo(video,now).landmarks[0];
-      updateTrackingStats(now, !!points);
-      processFrame(points,now);
+      const results = detector.detectForVideo(video,now);
+      const hands = getTwoHands(results);
+      updateTrackingStats(now, !!hands);
+      processFrame(hands,now);
     }
   } catch(e) {stopCamera();say(`손 추적 오류: ${e.message}. 카메라를 다시 켜 주세요.`);return;}
   raf=requestAnimationFrame(loop);
 }
 $('train').onclick=async()=>{
   training=true;predicting=false;ring=[];clearPrediction();controls();
-  resetTrackingStats(); trackingInfo.textContent = '분석 FPS — · 학습 중 추적 일시 정지';
+  resetTrackingStats(); trackingInfo.textContent = '분석 FPS — · 학습 중 양손 추적 일시 정지';
   model?.dispose(); model=null; trainedCounts=null; $('progress').value=0; controls(); let candidate,x,y;
   try {
     const rows=data.flatMap((sequences,label)=>sequences.map(s=>({x:features(s),y:label})));
@@ -332,13 +352,13 @@ $('train').onclick=async()=>{
       $('training').textContent=`${epoch+1} / 60회 · 학습 데이터 정확도 ${((logs.acc??logs.accuracy??0)*100).toFixed(0)}%`;
       await tf.nextFrame();
     }}});
-    model=candidate;candidate=null; trainedCounts=data.map(d=>d.length); await model.save(MODEL_KEY); await saveState(); selectTab('predict',true); say('학습 완료. 실시간 예측을 켜고 새로운 동작으로 시험하세요.');
+    model=candidate;candidate=null; trainedCounts=data.map(d=>d.length); try { await model.save(TRAINED_MODEL_KEY); } catch { say('모델은 학습했지만 브라우저 저장공간에 모델을 보관하지 못했습니다.'); } await saveState(); selectTab('predict',true); say('학습 완료. 실시간 예측을 켜고 새로운 동작으로 시험하세요.');
     $('training').textContent+=' · 완료 (새 데이터 성능은 별도 확인 필요)';
   } catch(e) {$('training').textContent=`학습 실패: ${e.message}`;}
   finally {x?.dispose();y?.dispose();candidate?.dispose();training=false;ring=[];resetTrackingStats();controls();}
 };
 $('predict').onclick=()=>{predicting=!predicting;ring=[];clearPrediction(predicting?'1.5초 동안 손 모양을 유지하거나 동작을 보여 주세요.':'예측 중지');controls();};
-$('reset').onclick=async()=>{if(!confirm('수집한 좌표, 저장된 수화 영상과 수화 사전, 학습 모델을 모두 초기화할까요?'))return;data=[[],[]];library=[null,null];model?.dispose();model=null;trainedCounts=null;predicting=false;ring=[];$('progress').value=0;$('training').textContent='학습 데이터 대기 중';clearPrediction();try{if(tf)try{await tf.io.removeModel(MODEL_KEY);}catch{}await saveState();}catch(error){say(`초기화 저장 오류: ${error.message}`);}renderLibrary();say('수집 데이터, 저장 영상, 수화 사전과 모델을 초기화했습니다.');controls();};
+$('reset').onclick=async()=>{if(!confirm('수집한 좌표, 저장된 수화 영상과 사전, 학습 모델을 모두 초기화할까요?'))return;data=[[],[]];library=[null,null];model?.dispose();model=null;trainedCounts=null;if(tf){try{await tf.io.removeModel(TRAINED_MODEL_KEY);}catch{}}predicting=false;ring=[];$('progress').value=0;$('training').textContent='학습 데이터 대기 중';clearPrediction();await saveState();renderLibrary();say('수집 데이터와 수화 사전을 초기화했습니다.');controls();};
 restoreState();
 controls();
 
